@@ -27,6 +27,8 @@ _DASHBOARD_READ_ACTIONS = ["quicksight:DescribeDashboard", "quicksight:QueryDash
 def _client(service: str) -> Any:
     """Load QuickSight credentials from QUICKSIGHT_ENV_FILE or ./quicksight.env."""
     configured = os.environ.get("QUICKSIGHT_ENV_FILE", "").strip()
+    if not configured and os.environ.get("AWS_ENV_FILE", "").strip():
+        return _base_client(service)
     source = Path(configured) if configured else Path(__file__).resolve().parent / "quicksight.env"
     if not source.is_file():
         raise ValueError("No existe el archivo de credenciales QuickSight; no se usa otra cuenta como fallback.")
@@ -80,10 +82,51 @@ def _validate(operation: str, request: dict[str, Any]) -> None:
     validate_parameters(request, shape)
 
 
+_OWNER_ACTIONS = {
+    "data_set": ["DescribeDataSet", "DescribeDataSetPermissions", "PassDataSet", "DescribeIngestion",
+                 "ListIngestions", "UpdateDataSet", "DeleteDataSet", "CreateIngestion", "CancelIngestion",
+                 "UpdateDataSetPermissions"],
+    "analysis": ["RestoreAnalysis", "UpdateAnalysisPermissions", "DeleteAnalysis", "DescribeAnalysisPermissions",
+                 "QueryAnalysis", "DescribeAnalysis", "UpdateAnalysis"],
+    "dashboard": ["DescribeDashboard", "ListDashboardVersions", "UpdateDashboardPermissions", "QueryDashboard",
+                  "UpdateDashboard", "DeleteDashboard", "DescribeDashboardPermissions",
+                  "UpdateDashboardPublishedVersion"]}
+
+
+def _owner_permissions(kind: str) -> list[dict[str, Any]]:
+    """Full permissions for the caller; otherwise nobody owns an asset created by API."""
+    identity = _client("sts").get_caller_identity()
+    match = re.fullmatch(r"arn:aws:(?:sts::[0-9]+:assumed-role|iam::[0-9]+:user)/(.+)", identity["Arn"])
+    if not match:
+        raise ValueError("No se pudo deducir el usuario QuickSight; indica permissions de forma explícita.")
+    user = _client("quicksight").describe_user(AwsAccountId=identity["Account"], Namespace="default",
+                                               UserName=match.group(1))["User"]
+    return [{"Principal": user["Arn"], "Actions": [f"quicksight:{a}" for a in _OWNER_ACTIONS[kind]]}]
+
+
 def _asset_response(response: dict[str, Any]) -> dict[str, Any]:
     return {key: response[key] for key in ("Arn", "DataSourceId", "DataSetId", "AnalysisId",
             "DashboardId", "CreationStatus", "IngestionId", "IngestionStatus", "VersionArn",
             "DashboardArn", "RequestId") if key in response}
+
+
+def _wait_data_set(client: Any, request: dict[str, Any], deadline: float,
+                   ingestion_id: str = "") -> dict[str, Any]:
+    """Datasets have no status of their own: for SPICE, wait for an ingestion (default: the latest)."""
+    result = {"resource_type": "data_set", "resource_id": request["DataSetId"]}
+    if client.describe_data_set(**request)["DataSet"].get("ImportMode") != "SPICE":
+        return {**result, "status": "AVAILABLE", "errors": []}
+    while True:
+        if ingestion_id:
+            latest = client.describe_ingestion(**request, IngestionId=ingestion_id)["Ingestion"]
+        else:
+            latest = max(client.list_ingestions(**request, MaxResults=100).get("Ingestions", []),
+                         key=lambda item: item["CreatedTime"], default={})
+        status = latest.get("IngestionStatus", "NO_INGESTION")
+        if status in ("COMPLETED", "FAILED", "CANCELLED") or time.monotonic() >= deadline:
+            return {**result, "status": status, "ingestion_id": latest.get("IngestionId"),
+                    "rows": latest.get("RowInfo"), "errors": latest.get("ErrorInfo") or []}
+        time.sleep(3)
 
 
 def _glue_type_to_qs(glue_type: str) -> str:
@@ -355,6 +398,8 @@ def register_quicksight_tools(mcp: Any) -> None:
                 "permission_principals": [p.get("Principal") for p in permissions or []]}, dry_run)
             if plan:
                 return plan
+            if permissions is None:
+                request["Permissions"] = _owner_permissions("data_set")
             return _asset_response(_client("quicksight").create_data_set(**request))
         return _call(run)
 
@@ -397,6 +442,8 @@ def register_quicksight_tools(mcp: Any) -> None:
                 "permission_principals": [p.get("Principal") for p in permissions or []]}, dry_run)
             if plan:
                 return plan
+            if permissions is None:
+                request["Permissions"] = _owner_permissions("analysis")
             return _asset_response(_client("quicksight").create_analysis(**request))
         return _call(run)
 
@@ -436,6 +483,8 @@ def register_quicksight_tools(mcp: Any) -> None:
                 "permission_principals": [p.get("Principal") for p in permissions or []]}, dry_run)
             if plan:
                 return plan
+            if permissions is None:
+                request["Permissions"] = _owner_permissions("dashboard")
             return _asset_response(_client("quicksight").create_dashboard(**request))
         return _call(run)
 
@@ -528,8 +577,11 @@ def register_quicksight_tools(mcp: Any) -> None:
 
     @mcp.tool()
     def quicksight_wait_asset(resource_type: str, resource_id: str, aws_account_id: str = "",
-                              timeout_seconds: int = 120) -> str:
-        """Espera creación/actualización de datasource, dataset, analysis o dashboard."""
+                              timeout_seconds: int = 120, version_number: int = 0) -> str:
+        """Espera un datasource, dataset (carga SPICE), analysis o dashboard y devuelve sus errores.
+
+        En dashboards indica version_number tras un update: sin él se mira la versión publicada.
+        """
         def run() -> Any:
             operations = {"data_source": ("describe_data_source", "DataSourceId", "DataSource"),
                           "data_set": ("describe_data_set", "DataSetId", "DataSet"),
@@ -540,13 +592,19 @@ def register_quicksight_tools(mcp: Any) -> None:
             operation, id_key, result_key = operations[resource_type]
             client = _client("quicksight")
             request = {"AwsAccountId": _account(aws_account_id), id_key: _id(resource_id, "resource_id")}
+            if resource_type == "dashboard" and version_number:
+                request["VersionNumber"] = version_number
             deadline = time.monotonic() + min(max(timeout_seconds, 1), 600)
+            if resource_type == "data_set":
+                return _wait_data_set(client, request, deadline)
             while True:
                 resource = getattr(client, operation)(**request)[result_key]
                 version = resource.get("Version", {}) if resource_type == "dashboard" else {}
                 status = version.get("Status") or resource.get("Status", "UNKNOWN")
                 if status.endswith("SUCCESSFUL") or status.endswith("FAILED") or time.monotonic() >= deadline:
                     return {"resource_type": resource_type, "resource_id": resource_id, "status": status,
-                            "version_number": version.get("VersionNumber")}
+                            "version_number": version.get("VersionNumber"),
+                            "errors": version.get("Errors") or resource.get("Errors")
+                            or resource.get("ErrorInfo") or []}
                 time.sleep(2)
         return _call(run)

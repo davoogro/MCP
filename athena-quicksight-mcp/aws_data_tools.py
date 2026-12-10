@@ -18,7 +18,8 @@ from typing import Any, Callable, Mapping
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
+from dotenv import dotenv_values
 
 
 _CONFIG = Config(connect_timeout=5, read_timeout=20, retries={"mode": "standard", "max_attempts": 3})
@@ -47,14 +48,36 @@ def _json(value: Any) -> str:
     return json.dumps(scrub(value), ensure_ascii=False, default=default)
 
 
+# Validation errors explain how to fix the request (SQL syntax, bad column...).
+# Any other code, such as AccessDenied, keeps its message hidden.
+_EXPLAINED_CODES = {"InvalidRequestException", "InvalidParameterValueException", "ValidationException",
+                    "InvalidInputException", "ResourceNotFoundException", "EntityNotFoundException",
+                    "ResourceExistsException", "ConflictException", "LimitExceededException",
+                    "UnsupportedUserEditionException", "MetadataException"}
+_AUTH_CODES = {"ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId",
+               "UnrecognizedClientException", "SignatureDoesNotMatch", "InvalidSignatureException"}
+
+
 def _safe_error(exc: Exception) -> dict[str, str]:
     if isinstance(exc, ClientError):
-        code = exc.response.get("Error", {}).get("Code", "AWSClientError")
-        return {"error": str(code), "operation": exc.operation_name}
+        error = exc.response.get("Error", {})
+        code = str(error.get("Code", "AWSClientError"))
+        result = {"error": code, "operation": exc.operation_name}
+        if code in _EXPLAINED_CODES:
+            result["message"] = str(error.get("Message", ""))[:1000]
+        elif code in _AUTH_CODES:
+            result["hint"] = "Credenciales AWS vencidas o inválidas; renovar el archivo AWS_ENV_FILE."
+        return result
+    if isinstance(exc, ParamValidationError):
+        return {"error": "ParamValidationError", "message": str(exc)[:1000]}
+    if type(exc).__module__.startswith("pyathena"):
+        if isinstance(exc.__cause__, ClientError):
+            return _safe_error(exc.__cause__)
+        return {"error": type(exc).__name__, "message": str(exc)[:1000]}
     if isinstance(exc, BotoCoreError):
         return {"error": type(exc).__name__}
     if isinstance(exc, (ValueError, TypeError, KeyError)):
-        return {"error": type(exc).__name__, "message": str(exc)[:240]}
+        return {"error": type(exc).__name__, "message": str(exc)[:1000]}
     return {"error": type(exc).__name__}
 
 
@@ -81,8 +104,21 @@ def _artifact_path(relative_path: str) -> Path:
     return path
 
 
+def _aws_env() -> Mapping[str, str]:
+    """Credentials from AWS_ENV_FILE, read on every call so renewing them needs no restart."""
+    configured = os.environ.get("AWS_ENV_FILE", "").strip()
+    if not configured:
+        return os.environ
+    if not Path(configured).is_file():
+        raise ValueError("AWS_ENV_FILE no existe; no se usan otras credenciales como fallback.")
+    values = {k.upper(): v for k, v in dotenv_values(configured, interpolate=False).items() if v}
+    if not values.get("AWS_ACCESS_KEY_ID") or not values.get("AWS_SECRET_ACCESS_KEY"):
+        raise ValueError("AWS_ENV_FILE requiere aws_access_key_id y aws_secret_access_key.")
+    return values
+
+
 def _client(service: str, *, credential_values: Mapping[str, str] | None = None) -> Any:
-    env = credential_values if credential_values is not None else os.environ
+    env = credential_values if credential_values is not None else _aws_env()
     kwargs: dict[str, Any] = {"region_name": env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION")
                                        or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")}
     access = env.get("AWS_ACCESS_KEY_ID")
