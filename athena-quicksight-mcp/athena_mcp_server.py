@@ -5,6 +5,7 @@ Athena MCP Server
 MCP server para Amazon Athena usando pyathena + FastMCP.
 
 Variables de entorno requeridas:
+  AWS_ENV_FILE           - Archivo con las credenciales (se relee en cada llamada), o bien:
   AWS_ACCESS_KEY_ID      - Clave de acceso AWS
   AWS_SECRET_ACCESS_KEY  - Clave secreta AWS
   AWS_REGION             - Región AWS (ej: us-east-1)
@@ -91,16 +92,14 @@ from mcp.server.fastmcp import FastMCP
 import sqlparse
 from sqlparse import tokens as sql_tokens
 
-from aws_data_tools import _client, _safe_error, register_tools
+from aws_data_tools import _aws_env, _client, _safe_error, register_tools
+from dashboard_tools import register_dashboard_tools
 from quicksight_tools import register_quicksight_tools
 
 # ============================================================
 # Configuración desde variables de entorno
 # ============================================================
 
-AWS_ACCESS_KEY_ID     = os.environ.get("AWS_ACCESS_KEY_ID", "")
-AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
-AWS_SESSION_TOKEN     = os.environ.get("AWS_SESSION_TOKEN", "")
 AWS_REGION            = os.environ.get("AWS_REGION", "")
 ATHENA_DATABASE       = os.environ.get("ATHENA_DATABASE", "")
 ATHENA_WORKGROUP      = os.environ.get("ATHENA_WORKGROUP", "primary")
@@ -215,11 +214,12 @@ def get_connection(database: str | None = None) -> Any:
     kwargs: dict[str, Any] = {"region_name": AWS_REGION}
     if db:
         kwargs["schema_name"] = db
-    if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
-        kwargs["aws_access_key_id"]     = AWS_ACCESS_KEY_ID
-        kwargs["aws_secret_access_key"] = AWS_SECRET_ACCESS_KEY
-    if AWS_SESSION_TOKEN:
-        kwargs["aws_session_token"] = AWS_SESSION_TOKEN
+    env = _aws_env()
+    if env.get("AWS_ACCESS_KEY_ID") and env.get("AWS_SECRET_ACCESS_KEY"):
+        kwargs["aws_access_key_id"]     = env["AWS_ACCESS_KEY_ID"]
+        kwargs["aws_secret_access_key"] = env["AWS_SECRET_ACCESS_KEY"]
+    if env.get("AWS_SESSION_TOKEN"):
+        kwargs["aws_session_token"] = env["AWS_SESSION_TOKEN"]
     if ATHENA_OUTPUT_S3:
         kwargs["s3_staging_dir"] = ATHENA_OUTPUT_S3
     if ATHENA_WORKGROUP:
@@ -499,6 +499,7 @@ def clear_cache() -> str:
 
 register_tools(mcp)
 register_quicksight_tools(mcp)
+register_dashboard_tools(mcp)
 
 
 # ============================================================
@@ -509,10 +510,10 @@ def _validate_env() -> list[str]:
     errors = []
     if not AWS_REGION:
         errors.append("AWS_REGION no configurado.")
-    if not AWS_ACCESS_KEY_ID:
-        errors.append("AWS_ACCESS_KEY_ID no configurado.")
-    if not AWS_SECRET_ACCESS_KEY:
-        errors.append("AWS_SECRET_ACCESS_KEY no configurado.")
+    if not os.environ.get("AWS_ENV_FILE"):
+        for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            if not os.environ.get(key):
+                errors.append(f"{key} no configurado.")
     if not ATHENA_OUTPUT_S3 and ATHENA_WORKGROUP == "primary":
         errors.append(
             "ATHENA_OUTPUT_S3 no definido y workgroup es 'primary'. "

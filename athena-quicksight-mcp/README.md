@@ -26,6 +26,22 @@ EventBridge, Step Functions, CloudWatch Logs y QuickSight**.
 | CloudWatch Logs | `cloudwatch_list_log_streams`, `cloudwatch_get_log_events` |
 | QuickSight | `quicksight_identity`, `quicksight_status`, `quicksight_list_*`, `quicksight_get_*`, `quicksight_build_table_definition`, `quicksight_create_*`, `quicksight_update_*`, `quicksight_publish_dashboard_version`, `quicksight_grant_dashboard_read`, `quicksight_start_ingestion`, `quicksight_wait_asset` |
 
+## De la consulta al dashboard
+
+| Paso | Tool |
+|---|---|
+| 1. Revisar el SQL (errores, particiones, columnas) | `athena_review_query` |
+| 2. Buscar la fuente Athena por nombre | `quicksight_search` |
+| 3. Crear o actualizar el dataset desde SQL | `quicksight_save_sql_data_set` |
+| 4. Generar KPIs, barras, líneas, tortas, mapas, tablas y filtros | `quicksight_build_dashboard_definition` |
+| 5. Programar el refresco SPICE | `quicksight_schedule_refresh` |
+| 6. Publicar y compartir | `quicksight_publish_dashboard_version`, `quicksight_grant_dashboard_read` |
+
+`quicksight_dashboard_from_sql` hace los pasos 1, 3 y 4 y crea el dashboard en una llamada, primero como plan
+(`dry_run=true`). Uno nuevo queda visible solo para quien lo crea; si ya existía se genera una versión
+sin publicar, y requiere `allow_replace=true`. La definición generada es de una sola hoja: reemplaza
+todas las hojas del dashboard existente en esa versión.
+
 ## Instalación
 
 ```bash
@@ -47,6 +63,8 @@ Registro en el cliente MCP (usa rutas absolutas al intérprete):
 }
 ```
 
+Con credenciales temporales, apunta `AWS_ENV_FILE` al archivo donde las renuevas: se relee en cada llamada.
+
 QuickSight puede vivir en otra cuenta: pon sus credenciales en `quicksight.env`
 (mismas claves `AWS_*`) o apunta `QUICKSIGHT_ENV_FILE` a otro archivo.
 
@@ -58,6 +76,6 @@ Apunta `AWS_CA_BUNDLE` a ese archivo. `AWS_DISABLE_SSL_VERIFY=1` existe solo com
 ## Tests
 
 ```bash
-python -m unittest test_aws_data_tools test_quicksight_tools
+python -m unittest test_aws_data_tools test_quicksight_tools test_dashboard_tools
 python smoke_aws_data.py   # contra una cuenta real, solo lecturas
 ```
